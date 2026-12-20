@@ -67,6 +67,8 @@ fn start(spec: Spec) -> Result<(), String> {
         signal: None,
         peak_memory_kb: None,
         cpu_seconds: None,
+        peak_gpu_memory_mb: None,
+        gpus: None,
         note: None,
         rerun_of,
         worktree,
@@ -244,7 +246,9 @@ pub fn exec(id: u32) -> Result<(), String> {
                 run.pid = Some(pid);
                 run.proc_start = proc_start;
             })?;
-            wait_with_usage(pid)?
+            let gpu_sampler = GpuSampler::start(environment.get("PATH").cloned());
+            let result = wait_with_usage(pid)?;
+            (result.0, result.1, gpu_sampler.finish())
         }
         Err(error) => {
             eprintln!("runs: couldn't start {}: {error}", run.command[0]);
@@ -257,7 +261,7 @@ pub fn exec(id: u32) -> Result<(), String> {
         }
     };
 
-    let (status, usage) = status;
+    let (status, usage, gpu) = status;
     let run = store::update(id, |run| {
         run.ended = Some(Local::now());
         run.exit_code = status.code();
@@ -265,12 +269,51 @@ pub fn exec(id: u32) -> Result<(), String> {
         run.peak_memory_kb = Some(usage.ru_maxrss.max(0) as u64);
         let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
         run.cpu_seconds = Some(seconds(usage.ru_utime) + seconds(usage.ru_stime));
+        if let Some(gpu) = gpu {
+            run.peak_gpu_memory_mb = Some(gpu.memory_mb);
+            run.gpus = Some(gpu.gpus.into_iter().collect());
+        }
     })?;
     println!("── run {id} {}", run.status().label());
     if !status.success() {
         pause_before_closing();
     }
     Ok(())
+}
+
+/// Samples the run's GPU use every 2 seconds in the background, keeping the peak memory and every
+/// GPU it touched. Does nothing without nvidia-smi.
+struct GpuSampler {
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: std::sync::Arc<std::sync::Mutex<Option<crate::usage::Gpu>>>,
+}
+
+impl GpuSampler {
+    fn start(path: Option<String>) -> GpuSampler {
+        let sampler = GpuSampler { done: Default::default(), seen: Default::default() };
+        let (done, seen) = (sampler.done.clone(), sampler.seen.clone());
+        let group = unsafe { libc::getpgrp() };
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                // Stop quietly on machines without nvidia-smi.
+                let Some(groups) = crate::usage::gpu_by_process_group(path.as_deref()) else { return };
+                if let Some(now) = groups.get(&group) {
+                    let mut seen = seen.lock().unwrap();
+                    let peak = seen.get_or_insert_with(Default::default);
+                    peak.memory_mb = peak.memory_mb.max(now.memory_mb);
+                    peak.gpus.extend(&now.gpus);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+        sampler
+    }
+
+    /// What it saw: None if the run never used a GPU (or there's no nvidia-smi).
+    fn finish(self) -> Option<crate::usage::Gpu> {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.seen.lock().unwrap().take()
+    }
 }
 
 /// Waits for the command and returns its exit status plus the kernel's resource totals for it and

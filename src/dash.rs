@@ -28,6 +28,8 @@ struct Dash {
     /// Running runs' current usage, and the CPU % since the previous refresh.
     live: HashMap<u32, (Live, Option<f64>)>,
     last_sample: Instant,
+    /// Running runs' GPU use; None when there's no nvidia-smi (then the column is hidden).
+    gpu: Option<HashMap<u32, usage::Gpu>>,
     /// A note being typed: the run's id and the text so far.
     editing_note: Option<(u32, String)>,
     message: String,
@@ -44,6 +46,7 @@ pub fn run() -> std::io::Result<()> {
         editing_note: None,
         live: HashMap::new(),
         last_sample: Instant::now(),
+        gpu: None,
         message: String::new(),
         quit: false,
     };
@@ -97,8 +100,34 @@ impl Dash {
             live.insert(run.id, (now, percent));
         }
         self.live = live;
+        // nvidia-smi takes a moment, so only ask while something is running.
+        self.gpu = if self.live.is_empty() {
+            self.runs.iter().any(|run| run.gpus.is_some()).then(HashMap::new)
+        } else {
+            usage::gpu_by_process_group(None).map(|groups| {
+                self.runs
+                    .iter()
+                    .filter(|run| self.live.contains_key(&run.id))
+                    .filter_map(|run| {
+                        let group = unsafe { libc::getpgid(run.pid.unwrap_or(0) as i32) };
+                        Some((run.id, groups.get(&group)?.clone()))
+                    })
+                    .collect()
+            })
+        };
         self.last_sample = Instant::now();
         self.restore_selection();
+    }
+
+    /// The GPU column: memory and utilization now for running runs, the peak memory for finished ones.
+    fn gpu_cell(&self, run: &Run) -> String {
+        match self.gpu.as_ref().and_then(|gpu| gpu.get(&run.id)) {
+            Some(now) => match now.utilization {
+                Some(busy) => format!("{} {busy}%", usage::format_memory(now.memory_mb * 1024)),
+                None => usage::format_memory(now.memory_mb * 1024),
+            },
+            None => run.peak_gpu_memory_mb.map(|mb| usage::format_memory(mb * 1024)).unwrap_or_default(),
+        }
     }
 
     /// The memory column: now for running runs, the peak for finished ones.
@@ -269,6 +298,7 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
                 Cell::from(control::duration(run)),
                 Cell::from(dash.memory(run)),
                 Cell::from(dash.cpu(run)),
+                Cell::from(dash.gpu_cell(run)),
             ])
         })
         .collect();
@@ -281,9 +311,10 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
         Constraint::Length(8),
         Constraint::Length(8),
         Constraint::Length(6),
+        Constraint::Length(if dash.gpu.is_some() { 13 } else { 0 }),
     ];
     let table_widget = Table::new(rows, widths)
-        .header(Row::new(["id", "status", "command", "repo@commit", "started", "time", "memory", "cpu"]).style(Style::new().bold().dim()))
+        .header(Row::new(["id", "status", "command", "repo@commit", "started", "time", "memory", "cpu", "gpu"]).style(Style::new().bold().dim()))
         .row_highlight_style(Style::new().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
         .highlight_symbol("▶ ")
         .block(Block::new().borders(Borders::BOTTOM).border_style(Style::new().dim()));
@@ -324,6 +355,21 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
         };
         if let Some(text) = usage_line {
             lines.push(Line::from(vec![label("usage"), Span::raw(text)]));
+        }
+        let gpu_line = match dash.gpu.as_ref().and_then(|gpu| gpu.get(&run.id)) {
+            Some(now) => Some(format!(
+                "now {} on {}{}",
+                usage::format_memory(now.memory_mb * 1024),
+                usage::format_gpus(&now.gpus),
+                now.utilization.map(|u| format!(", {u}% busy (the whole GPU, anyone's work)")).unwrap_or_default()
+            )),
+            None => run.peak_gpu_memory_mb.map(|mb| {
+                let gpus = run.gpus.clone().unwrap_or_default().into_iter().collect();
+                format!("peak {} on {} (sampled every 2 s)", usage::format_memory(mb * 1024), usage::format_gpus(&gpus))
+            }),
+        };
+        if let Some(text) = gpu_line {
+            lines.push(Line::from(vec![label("gpu"), Span::raw(text)]));
         }
         if let Some(note) = &run.note {
             lines.push(Line::from(vec![label("note"), Span::raw(note.clone()).cyan()]));

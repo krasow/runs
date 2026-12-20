@@ -37,6 +37,11 @@ pub struct Run {
     pub peak_memory_kb: Option<u64>,
     #[serde(default)]
     pub cpu_seconds: Option<f64>,
+    /// Peak GPU memory and the GPUs used, sampled every few seconds while it ran (if nvidia-smi exists).
+    #[serde(default)]
+    pub peak_gpu_memory_mb: Option<u64>,
+    #[serde(default)]
+    pub gpus: Option<Vec<u32>>,
     /// Your note on the run (`runs --note`, or `n` in the dashboard).
     #[serde(default)]
     pub note: Option<String>,
