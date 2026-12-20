@@ -192,7 +192,7 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
             Row::new(vec![
                 Cell::from(run.id.to_string()),
                 Cell::from(status.label()).style(status_style(&status)),
-                Cell::from(run.name.clone().unwrap_or_else(|| run.command_line())),
+                Cell::from(run.title()),
                 Cell::from(control::where_from(run)),
                 Cell::from(run.started.format("%b %d %H:%M").to_string()),
                 Cell::from(control::duration(run)),
@@ -229,6 +229,13 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
                 git_line.push(Span::raw("  + uncommitted changes, saved in diff.patch").yellow());
             }
             lines.push(Line::from(git_line));
+        }
+        if let Some(original) = run.rerun_of {
+            let how = match &run.worktree {
+                Some(worktree) => format!("rerun of {original}, with its exact code (worktree {})", worktree.path),
+                None => format!("rerun of {original}"),
+            };
+            lines.push(Line::from(vec![label("rerun"), Span::raw(how)]));
         }
         lines.push(Line::from(vec![label("log"), Span::raw(run.log_path().display().to_string()).dim()]));
         lines.push(Line::raw(""));

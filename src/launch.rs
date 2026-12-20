@@ -11,12 +11,12 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use chrono::Local;
 
-use crate::store::{self, GitInfo, Run, TMUX_SESSION};
+use crate::store::{self, GitInfo, Run, Worktree, TMUX_SESSION};
 
 /// Environment variables kept in the run's record, for reproducing it. (The full environment
 /// is passed to the run privately and not kept.)
@@ -26,11 +26,26 @@ fn worth_recording(name: &str) -> bool {
     EXACT.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
-pub fn start(command: Vec<String>, name: Option<String>) -> Result<(), String> {
+/// What to start: a new command (`runs -- ...`) or a rerun of an earlier one.
+pub struct Spec {
+    pub command: Vec<String>,
+    pub name: Option<String>,
+    pub cwd: PathBuf,
+    pub rerun_of: Option<u32>,
+    pub worktree: Option<Worktree>,
+}
+
+/// `runs -- <command>`: start it in the current folder.
+pub fn start_new(command: Vec<String>, name: Option<String>) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    start(Spec { command, name, cwd, rerun_of: None, worktree: None })
+}
+
+fn start(spec: Spec) -> Result<(), String> {
+    let Spec { command, name, cwd, rerun_of, worktree } = spec;
     if command.is_empty() {
         return Err("nothing to run; usage: runs -- <command> [args...]".into());
     }
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let cwd_text = cwd.display().to_string();
     let environment: BTreeMap<String, String> = std::env::vars().collect();
 
@@ -50,6 +65,8 @@ pub fn start(command: Vec<String>, name: Option<String>) -> Result<(), String> {
         ended: None,
         exit_code: None,
         signal: None,
+        rerun_of,
+        worktree,
     };
     run.save()?;
 
@@ -95,6 +112,80 @@ fn open_tmux_window(run: &Run, cwd: &str) -> Result<(), String> {
         return Err(format!("tmux failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
     Ok(())
+}
+
+/// `runs --rerun ID`: the same command in the same folder, with the code as it is now.
+/// `exact`: with the code as it was, from a temporary worktree at the run's commit plus its diff.patch.
+pub fn rerun(id: u32, exact: bool) -> Result<(), String> {
+    let original = store::load(id)?;
+    let spec = |cwd: PathBuf, worktree: Option<Worktree>| Spec {
+        command: original.command.clone(),
+        name: original.name.clone(),
+        cwd,
+        rerun_of: Some(id),
+        worktree,
+    };
+    if !exact {
+        warn_if_code_changed(&original);
+        return start(spec(PathBuf::from(&original.cwd), None));
+    }
+
+    let git = original.git.as_ref().ok_or(format!("run {id} wasn't in a git repository, so there's no exact code to restore"))?;
+    let repo = git_output(Path::new(&original.cwd), &["rev-parse", "--show-toplevel"])
+        .ok_or(format!("{} is no longer a git repository", original.cwd))?;
+    let repo = repo.trim().to_string();
+    let subfolder = Path::new(&original.cwd).strip_prefix(&repo).unwrap_or(Path::new("")).to_path_buf();
+
+    let path = store::base_dir().join("worktrees").join(format!("rerun-of-{id}-{}", Local::now().format("%Y%m%d-%H%M%S")));
+    let path_text = path.display().to_string();
+    git_checked(Path::new(&repo), &["worktree", "add", "--detach", &path_text, &git.commit])?;
+    let worktree = Worktree { repo: repo.clone(), path: path_text.clone() };
+
+    let patch = original.dir().join("diff.patch");
+    if patch.exists() {
+        if let Err(error) = git_checked(&path, &["apply", "--binary", &patch.display().to_string()]) {
+            let _ = Command::new("git").args(["-C", &repo, "worktree", "remove", "--force", &path_text]).output();
+            return Err(format!("couldn't apply run {id}'s uncommitted changes: {error}"));
+        }
+    }
+    println!("exact code of run {id} ({}{}) checked out in {path_text}", short(&git.commit), if patch.exists() { " + its uncommitted changes" } else { "" });
+    if git.dirty && !patch.exists() {
+        println!("note: run {id} had new untracked files, which weren't saved and aren't in the worktree");
+    }
+    start(spec(path.join(subfolder), Some(worktree)))
+}
+
+/// Tells you if the code in the run's folder differs from what the run used.
+fn warn_if_code_changed(original: &Run) {
+    let Some(was) = &original.git else { return };
+    let folder = Path::new(&original.cwd);
+    let Some(now) = git_output(folder, &["rev-parse", "HEAD"]) else { return };
+    let now = now.trim();
+    let dirty_now = git_output(folder, &["status", "--porcelain"]).is_some_and(|s| !s.trim().is_empty());
+    if now != was.commit || dirty_now || was.dirty {
+        let describe = |commit: &str, dirty: bool| format!("{}{}", short(commit), if dirty { "+dirty" } else { "" });
+        println!(
+            "note: code differs from run {}: it used {}, the folder now has {}. For the original code: runs --rerun {} --exact",
+            original.id,
+            describe(&was.commit, was.dirty),
+            describe(now, dirty_now),
+            original.id
+        );
+    }
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn git_checked(dir: &Path, args: &[&str]) -> Result<(), String> {
+    let output = Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
 }
 
 /// Commit, branch and whether there are uncommitted changes (saved to `diff_path`).

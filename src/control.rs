@@ -55,7 +55,7 @@ pub fn remove(id: u32) -> Result<String, String> {
     if run.status().is_active() {
         return Err(format!("run {id} is still running; kill it first"));
     }
-    std::fs::remove_dir_all(run.dir()).map_err(|e| e.to_string())?;
+    run.delete()?;
     Ok(format!("removed run {id}"))
 }
 
@@ -77,7 +77,7 @@ pub fn clear(yes: bool) -> Result<String, String> {
         }
     }
     for run in &finished {
-        std::fs::remove_dir_all(run.dir()).map_err(|e| format!("{}: {e}", run.dir().display()))?;
+        run.delete()?;
     }
     let kept_note = if kept > 0 { format!("; kept {kept} still running") } else { String::new() };
     Ok(format!("deleted {} run(s){kept_note}", finished.len()))
@@ -93,7 +93,7 @@ pub fn print_list() {
             run.started.format("%b %d %H:%M"),
             duration(&run),
             where_from(&run),
-            run.name.clone().unwrap_or_else(|| run.command_line())
+            run.title()
         );
     }
 }

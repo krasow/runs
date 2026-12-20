@@ -16,6 +16,9 @@ Usage:
   runs --ls                     List runs
   runs --attach ID              Watch a running run (its tmux window)
   runs --log ID                 Its output in less (following it while it runs)
+  runs --rerun ID               Run the same command again, in the same folder, with today's code
+  runs --rerun ID --exact       ... with the run's exact code: a temporary git worktree at its
+                                commit plus its uncommitted changes (removed with --rm/--clear)
   runs --kill ID [--force]      Stop it: TERM to its whole process group (--force: KILL)
   runs --rm ID                  Delete a finished run's record
   runs --clear [--yes]          Delete every finished run's record (asks first unless --yes)
@@ -54,13 +57,18 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             println!("{HELP}");
             Ok(())
         }
-        Some("--") => launch::start(args[1..].to_vec(), None),
+        Some("--") => launch::start_new(args[1..].to_vec(), None),
+        Some("--rerun") | Some("rerun") => {
+            let exact = args.iter().any(|a| a == "--exact");
+            let id = args[1..].iter().find(|a| !a.starts_with('-')).ok_or("needs a run id")?;
+            launch::rerun(id.parse().map_err(|_| format!("{id} is not a run id"))?, exact)
+        }
         Some("--name") | Some("-n") => {
             let name = args.get(1).ok_or("--name needs a label")?.clone();
             if args.get(2).map(String::as_str) != Some("--") {
                 return Err("usage: runs --name LABEL -- <command> [args...]".into());
             }
-            launch::start(args[3..].to_vec(), Some(name))
+            launch::start_new(args[3..].to_vec(), Some(name))
         }
         Some("--ls") | Some("ls") => {
             control::print_list();

@@ -8,6 +8,7 @@ Start commands in tmux and keep a record of every run: command, folder, git comm
 cargo install --git https://github.com/krasow/runs
 runs -- python3 run_all.py   # start a run in a window of the tmux session "runs"
 runs                         # dashboard of all runs
+runs --rerun 9 [--exact]     # run 9 again (--exact: with its exact code, in a temporary worktree)
 runs --kill 9                # stop run 9 and everything it started
 runs --clear                 # delete all finished runs (asks first)
 runs --help                  # everything else

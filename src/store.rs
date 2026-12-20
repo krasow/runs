@@ -32,6 +32,19 @@ pub struct Run {
     pub exit_code: Option<i32>,
     /// Set when the run was ended by a signal (e.g. 15 for --kill, 9 for --kill --force).
     pub signal: Option<i32>,
+    /// Set for `runs --rerun`: the run this one repeats.
+    #[serde(default)]
+    pub rerun_of: Option<u32>,
+    /// Set for `runs --rerun --exact`: the temporary git worktree holding the original code.
+    #[serde(default)]
+    pub worktree: Option<Worktree>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Worktree {
+    /// The repository the worktree belongs to (needed to remove it).
+    pub repo: String,
+    pub path: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -101,6 +114,26 @@ impl Run {
 
     pub fn dir(&self) -> PathBuf {
         run_dir(self.id)
+    }
+
+    /// Deletes the run's record, and its worktree if it was an exact rerun.
+    pub fn delete(&self) -> Result<(), String> {
+        if let Some(worktree) = &self.worktree {
+            let _ = std::process::Command::new("git")
+                .args(["-C", &worktree.repo, "worktree", "remove", "--force", &worktree.path])
+                .output();
+            let _ = fs::remove_dir_all(&worktree.path);
+        }
+        fs::remove_dir_all(self.dir()).map_err(|e| format!("{}: {e}", self.dir().display()))
+    }
+
+    /// The command, or its label, plus "(rerun of 9)" for reruns.
+    pub fn title(&self) -> String {
+        let title = self.name.clone().unwrap_or_else(|| self.command_line());
+        match self.rerun_of {
+            Some(original) => format!("{title}  (rerun of {original})"),
+            None => title,
+        }
     }
 
     pub fn log_path(&self) -> PathBuf {
