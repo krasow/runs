@@ -3,6 +3,7 @@
 mod control;
 mod dash;
 mod launch;
+mod logfilter;
 mod store;
 
 const HELP: &str = "\
@@ -78,6 +79,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("__exec") => launch::exec(id_arg(1)?),
+        Some("__log") => logfilter::run(args.get(1).ok_or("__log needs a file")?),
         Some(other) => Err(format!("unknown option {other}. To run a command, put -- before it: runs -- {other} ...")),
     }
 }

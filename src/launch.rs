@@ -2,7 +2,7 @@
 //
 // `runs -- cmd args` records the run, then opens a window in the detached tmux session "runs" that
 // runs `runs __exec <id>`. That wrapper, inside the window:
-//   1. copies everything the window shows into output.log (tmux pipe-pane),
+//   1. copies everything the window shows into output.log (tmux pipe-pane, cleaned by `runs __log`),
 //   2. runs the command with your environment and a real terminal (progress bars, Ctrl-C work),
 //   3. records the exit code or signal when it ends; then the window closes.
 
@@ -124,10 +124,11 @@ pub fn exec(id: u32) -> Result<(), String> {
         .unwrap_or_default();
     let _ = fs::remove_file(&env_file);
 
-    // Copy the window's output into the log.
-    if let Ok(pane) = std::env::var("TMUX_PANE") {
+    // Copy the window's output into the log, cleaned into plain lines (see logfilter.rs).
+    if let (Ok(pane), Ok(exe)) = (std::env::var("TMUX_PANE"), std::env::current_exe()) {
+        let exe = store::shell_quote(&exe.display().to_string());
         let log = store::shell_quote(&run.log_path().display().to_string());
-        let _ = Command::new("tmux").args(["pipe-pane", "-o", "-t", &pane, &format!("cat >> {log}")]).status();
+        let _ = Command::new("tmux").args(["pipe-pane", "-o", "-t", &pane, &format!("{exe} __log {log}")]).status();
     }
     println!("── run {id}: {}  ({})", run.command_line(), run.cwd);
 
