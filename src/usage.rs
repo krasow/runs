@@ -1,7 +1,7 @@
-// Memory and CPU use: live for running runs (summed over the run's process group from /proc),
+// Memory and CPU use: live for running runs (summed over the run's process tree from /proc),
 // and recorded when a run ends (from the kernel, through wait4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What a running run's processes use right now.
 #[derive(Default, Clone, Copy)]
@@ -12,28 +12,66 @@ pub struct Live {
     pub processes: u32,
 }
 
-/// Usage of every process group, keyed by group id, in one pass over /proc.
-pub fn by_process_group() -> HashMap<i32, Live> {
+/// One process, from /proc/<pid>/stat.
+pub struct Process {
+    pub pid: i32,
+    pub parent: i32,
+    pub memory_kb: u64,
+    /// User + system CPU time so far, in seconds.
+    pub cpu_seconds: f64,
+}
+
+/// Every process on this machine.
+pub fn processes() -> Vec<Process> {
     let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) / 1024) as u64;
-    let mut groups: HashMap<i32, Live> = HashMap::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else { return groups };
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
-            continue;
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            // Fields after the ")" that ends the process name: parent is 1, utime 11, stime 12, rss 21.
+            let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+            let number = |index: usize| fields.get(index).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+            Some(Process {
+                pid,
+                parent: fields.get(1)?.parse().ok()?,
+                memory_kb: number(21) * page_kb,
+                cpu_seconds: (number(11) + number(12)) as f64 / ticks_per_second,
+            })
+        })
+        .collect()
+}
+
+/// `root` and everything it started, following parent links. This finds processes that moved to
+/// their own process group or session, as MPI launchers do with their proxies and ranks; it can't
+/// find ones that detached completely (daemons, whose parent becomes init).
+pub fn tree(processes: &[Process], root: i32) -> HashSet<i32> {
+    let mut members = HashSet::from([root]);
+    // Parents can have higher pids than children (pid wraparound), so repeat until nothing is added.
+    loop {
+        let before = members.len();
+        for process in processes {
+            if members.contains(&process.parent) {
+                members.insert(process.pid);
+            }
         }
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
-        // Fields after the ")" that ends the process name: state is 0, pgrp 2, utime 11, stime 12, rss 21.
-        let Some((_, rest)) = stat.rsplit_once(')') else { continue };
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        let number = |index: usize| fields.get(index).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
-        let Some(group) = fields.get(2).and_then(|f| f.parse::<i32>().ok()) else { continue };
-        let live = groups.entry(group).or_default();
-        live.memory_kb += number(21) * page_kb;
-        live.cpu_seconds += (number(11) + number(12)) as f64 / ticks_per_second;
+        if members.len() == before {
+            return members.into_iter().filter(|pid| processes.iter().any(|p| p.pid == *pid)).collect();
+        }
+    }
+}
+
+/// What the processes in `members` use together.
+pub fn total(processes: &[Process], members: &HashSet<i32>) -> Live {
+    let mut live = Live::default();
+    for process in processes.iter().filter(|p| members.contains(&p.pid)) {
+        live.memory_kb += process.memory_kb;
+        live.cpu_seconds += process.cpu_seconds;
         live.processes += 1;
     }
-    groups
+    live
 }
 
 /// "812 MB", "2.1 GB"
@@ -66,10 +104,16 @@ mod tests {
     }
 
     #[test]
-    fn sees_this_process_group() {
-        let group = unsafe { libc::getpgrp() };
-        let live = by_process_group().get(&group).copied().unwrap_or_default();
-        assert!(live.processes >= 1 && live.memory_kb > 0);
+    fn finds_children_in_other_process_groups() {
+        // A child that moves to its own session, like an MPI rank.
+        let mut child = std::process::Command::new("setsid").args(["sleep", "5"]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let table = processes();
+        let members = tree(&table, std::process::id() as i32);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(members.contains(&(child.id() as i32)));
+        assert!(total(&table, &members).memory_kb > 0);
     }
 }
 
@@ -84,9 +128,9 @@ pub struct Gpu {
     pub utilization: Option<u32>,
 }
 
-/// GPU use of every process group that has a process on a GPU. None if nvidia-smi isn't there
-/// or fails. `path` is the PATH to look for nvidia-smi in.
-pub fn gpu_by_process_group(path: Option<&str>) -> Option<HashMap<i32, Gpu>> {
+/// GPU use summed by `owner_of(pid)` (e.g. which run a process belongs to; None skips it).
+/// None if nvidia-smi isn't there or fails. `path` is the PATH to look for nvidia-smi in.
+pub fn gpu_use(path: Option<&str>, owner_of: impl Fn(i32) -> Option<i32>) -> Option<HashMap<i32, Gpu>> {
     let query = |what: &str| -> Option<String> {
         let mut command = std::process::Command::new("nvidia-smi");
         command.args([what, "--format=csv,noheader,nounits"]);
@@ -98,12 +142,7 @@ pub fn gpu_by_process_group(path: Option<&str>) -> Option<HashMap<i32, Gpu>> {
     };
     let gpus = query("--query-gpu=index,uuid,utilization.gpu")?;
     let apps = query("--query-compute-apps=pid,gpu_uuid,used_memory")?;
-    Some(group_gpu_use(&gpus, &apps, process_group))
-}
-
-fn process_group(pid: i32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(2)?.parse().ok()
+    Some(group_gpu_use(&gpus, &apps, owner_of))
 }
 
 /// Combines nvidia-smi's two CSV answers ("index, uuid, utilization" per GPU and

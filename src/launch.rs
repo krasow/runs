@@ -246,7 +246,7 @@ pub fn exec(id: u32) -> Result<(), String> {
                 run.pid = Some(pid);
                 run.proc_start = proc_start;
             })?;
-            let gpu_sampler = GpuSampler::start(environment.get("PATH").cloned());
+            let gpu_sampler = GpuSampler::start(pid as i32, environment.get("PATH").cloned());
             let result = wait_with_usage(pid)?;
             (result.0, result.1, gpu_sampler.finish())
         }
@@ -289,15 +289,16 @@ struct GpuSampler {
 }
 
 impl GpuSampler {
-    fn start(path: Option<String>) -> GpuSampler {
+    fn start(command_pid: i32, path: Option<String>) -> GpuSampler {
         let sampler = GpuSampler { done: Default::default(), seen: Default::default() };
         let (done, seen) = (sampler.done.clone(), sampler.seen.clone());
-        let group = unsafe { libc::getpgrp() };
         std::thread::spawn(move || {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 // Stop quietly on machines without nvidia-smi.
-                let Some(groups) = crate::usage::gpu_by_process_group(path.as_deref()) else { return };
-                if let Some(now) = groups.get(&group) {
+                let members = crate::usage::tree(&crate::usage::processes(), command_pid);
+                let in_run = |pid| members.contains(&pid).then_some(0);
+                let Some(found) = crate::usage::gpu_use(path.as_deref(), in_run) else { return };
+                if let Some(now) = found.get(&0) {
                     let mut seen = seen.lock().unwrap();
                     let peak = seen.get_or_insert_with(Default::default);
                     peak.memory_mb = peak.memory_mb.max(now.memory_mb);

@@ -20,7 +20,7 @@ Usage:
   runs --rerun ID               Run the same command again, in the same folder, with today's code
   runs --rerun ID --exact       ... with the run's exact code: a temporary git worktree at its
                                 commit plus its uncommitted changes (removed with --rm/--clear)
-  runs --kill ID [--force]      Stop it: TERM to its whole process group (--force: KILL)
+  runs --kill ID [--force]      Stop it: TERM to everything it started (--force: KILL)
   runs --note ID TEXT           Add a note to a run (\"\" removes it; no text shows it)
   runs --rm ID                  Delete a finished run's record
   runs --clear [--yes]          Delete every finished run's record (asks first unless --yes)

@@ -87,11 +87,15 @@ pub fn run() -> std::io::Result<()> {
 impl Dash {
     fn refresh(&mut self) {
         self.runs = store::load_all();
-        let groups = usage::by_process_group();
+        let table = usage::processes();
         let mut live = HashMap::new();
+        // Which run each process belongs to, for the GPU column.
+        let mut owner: HashMap<i32, i32> = HashMap::new();
         for run in self.runs.iter().filter(|run| run.status() == Status::Running) {
-            let group = unsafe { libc::getpgid(run.pid.unwrap_or(0) as i32) };
-            let Some(now) = groups.get(&group).copied() else { continue };
+            let Some(pid) = run.pid else { continue };
+            let members = usage::tree(&table, pid as i32);
+            owner.extend(members.iter().map(|member| (*member, run.id as i32)));
+            let now = usage::total(&table, &members);
             // CPU % over the last refresh: CPU seconds used since then / seconds passed.
             let percent = self.live.get(&run.id).and_then(|(before, _)| {
                 let seconds = self.last_sample.elapsed().as_secs_f64();
@@ -104,16 +108,8 @@ impl Dash {
         self.gpu = if self.live.is_empty() {
             self.runs.iter().any(|run| run.gpus.is_some()).then(HashMap::new)
         } else {
-            usage::gpu_by_process_group(None).map(|groups| {
-                self.runs
-                    .iter()
-                    .filter(|run| self.live.contains_key(&run.id))
-                    .filter_map(|run| {
-                        let group = unsafe { libc::getpgid(run.pid.unwrap_or(0) as i32) };
-                        Some((run.id, groups.get(&group)?.clone()))
-                    })
-                    .collect()
-            })
+            usage::gpu_use(None, |pid| owner.get(&pid).copied())
+                .map(|by_run| by_run.into_iter().map(|(id, gpu)| (id as u32, gpu)).collect())
         };
         self.last_sample = Instant::now();
         self.restore_selection();

@@ -15,10 +15,27 @@ pub fn kill(id: u32, force: bool) -> Result<String, String> {
     }
     let pid = run.pid.ok_or("run has no pid yet")? as libc::pid_t;
     let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-    // SAFETY: plain system calls on a process id we just checked belongs to this run.
+    // Signal the run's process group and, separately, everything the command started: MPI
+    // launchers, for one, put their proxies and ranks in process groups of their own.
+    // The runs wrapper (the command's parent) shares the group but must be spared: it records the
+    // result, and unlike TERM, KILL can't be caught.
+    let table = crate::usage::processes();
+    let mut members = crate::usage::tree(&table, pid);
+    let wrapper = table.iter().find(|process| process.pid == pid).map(|process| process.parent);
+    // SAFETY: plain system calls on process ids we just checked belong to this run.
     let group = unsafe { libc::getpgid(pid) };
-    let result = unsafe { if group > 0 { libc::kill(-group, signal) } else { libc::kill(pid, signal) } };
-    if result != 0 {
+    if group > 0 {
+        for process in &table {
+            if Some(process.pid) != wrapper && unsafe { libc::getpgid(process.pid) } == group {
+                members.insert(process.pid);
+            }
+        }
+    }
+    let mut signalled = false;
+    for member in members {
+        signalled |= unsafe { libc::kill(member, signal) } == 0;
+    }
+    if !signalled {
         return Err(format!("couldn't signal run {id}: {}", std::io::Error::last_os_error()));
     }
     let hint = if force { "" } else { " (if it doesn't stop, use --kill --force)" };
