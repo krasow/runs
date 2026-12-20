@@ -1,1 +1,3 @@
 target/
+# Output of examples/run_all.py when run from this folder.
+*.csv
