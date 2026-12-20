@@ -1,0 +1,87 @@
+// runs: start commands in tmux and keep a record of every run.
+
+mod control;
+mod dash;
+mod launch;
+mod store;
+
+const HELP: &str = "\
+runs: start commands in tmux and keep a record of every run
+
+Usage:
+  runs -- <command> [args...]   Start a run in a window of the tmux session \"runs\"
+  runs --name LABEL -- <command> ...
+  runs, runs --dash             Dashboard of all runs
+  runs --ls                     List runs
+  runs --attach ID              Watch a running run (its tmux window)
+  runs --log ID                 Its output in less (following it while it runs)
+  runs --kill ID [--force]      Stop it: TERM to its whole process group (--force: KILL)
+  runs --rm ID                  Delete a finished run's record
+  runs -h, --help               Show this help
+
+Dashboard keys:
+  up/down, j/k     Move
+  enter, a         Attach to the run's tmux window
+  l                Open its log
+  x                Kill it (asks first: y = TERM, Y = KILL)
+  d                Delete its record (finished runs only)
+  f                Show or hide finished runs
+  q, esc           Quit
+
+Each run records its command, folder, git commit (plus uncommitted changes in diff.patch),
+key environment variables, output and exit status in ~/.local/share/runs/<id>/
+(set RUNS_DIR to change). The command gets your current environment (conda, modules, ...).";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(message) = dispatch(&args) {
+        eprintln!("runs: {message}");
+        std::process::exit(1);
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<(), String> {
+    let id_arg = |index: usize| -> Result<u32, String> {
+        let text = args.get(index).ok_or("needs a run id (see runs --ls)")?;
+        text.parse().map_err(|_| format!("{text} is not a run id"))
+    };
+
+    match args.first().map(String::as_str) {
+        None | Some("--dash") | Some("dash") => dash::run().map_err(|e| e.to_string()),
+        Some("-h") | Some("--help") => {
+            println!("{HELP}");
+            Ok(())
+        }
+        Some("--") => launch::start(args[1..].to_vec(), None),
+        Some("--name") | Some("-n") => {
+            let name = args.get(1).ok_or("--name needs a label")?.clone();
+            if args.get(2).map(String::as_str) != Some("--") {
+                return Err("usage: runs --name LABEL -- <command> [args...]".into());
+            }
+            launch::start(args[3..].to_vec(), Some(name))
+        }
+        Some("--ls") | Some("ls") => {
+            control::print_list();
+            Ok(())
+        }
+        Some("--kill") | Some("kill") => {
+            let force = args.iter().any(|a| a == "--force" || a == "-9");
+            let id = args[1..].iter().find(|a| !a.starts_with('-')).ok_or("needs a run id")?;
+            let id = id.parse().map_err(|_| format!("{id} is not a run id"))?;
+            println!("{}", control::kill(id, force)?);
+            Ok(())
+        }
+        Some("--attach") | Some("attach") => run_in_terminal(control::attach_command(&store::load(id_arg(1)?)?)?),
+        Some("--log") | Some("log") => run_in_terminal(control::log_command(&store::load(id_arg(1)?)?)?),
+        Some("--rm") | Some("rm") => {
+            println!("{}", control::remove(id_arg(1)?)?);
+            Ok(())
+        }
+        Some("__exec") => launch::exec(id_arg(1)?),
+        Some(other) => Err(format!("unknown option {other}. To run a command, put -- before it: runs -- {other} ...")),
+    }
+}
+
+fn run_in_terminal(mut command: std::process::Command) -> Result<(), String> {
+    command.status().map(|_| ()).map_err(|e| e.to_string())
+}

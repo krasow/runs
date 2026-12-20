@@ -1,0 +1,148 @@
+// Doing things to runs: kill, attach, log, list, remove.
+
+use std::process::Command;
+
+use crate::launch::short;
+use crate::store::{self, Run, Status};
+
+/// Signals the run's whole process group, so child processes (srun, workers, ...) stop too.
+pub fn kill(id: u32, force: bool) -> Result<String, String> {
+    let run = store::load(id)?;
+    match run.status() {
+        Status::Running => {}
+        Status::OtherHost => return Err(format!("run {id} is on {}; kill it there", run.host)),
+        other => return Err(format!("run {id} isn't running ({})", other.label())),
+    }
+    let pid = run.pid.ok_or("run has no pid yet")? as libc::pid_t;
+    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    // SAFETY: plain system calls on a process id we just checked belongs to this run.
+    let group = unsafe { libc::getpgid(pid) };
+    let result = unsafe { if group > 0 { libc::kill(-group, signal) } else { libc::kill(pid, signal) } };
+    if result != 0 {
+        return Err(format!("couldn't signal run {id}: {}", std::io::Error::last_os_error()));
+    }
+    let hint = if force { "" } else { " (if it doesn't stop, use --kill --force)" };
+    Ok(format!("sent {} to run {id}{hint}", store::signal_name(signal)))
+}
+
+/// What attaching runs: switch to the window inside tmux, or attach the terminal to it.
+pub fn attach_command(run: &Run) -> Result<Command, String> {
+    if !run.status().is_active() {
+        return Err(format!("run {} has finished; see its output with runs --log {}", run.id, run.id));
+    }
+    let mut command = Command::new("tmux");
+    if std::env::var_os("TMUX").is_some() {
+        command.args(["switch-client", "-t", &run.tmux_target()]);
+    } else {
+        command.args(["attach-session", "-t", &run.tmux_target()]);
+    }
+    Ok(command)
+}
+
+/// The log in a pager: following new output if the run is still going, else at the end.
+pub fn log_command(run: &Run) -> Result<Command, String> {
+    let log = run.log_path();
+    if !log.exists() {
+        return Err(format!("run {} has no output yet", run.id));
+    }
+    let mut command = Command::new("less");
+    command.arg("-R").arg(if run.status().is_active() { "+F" } else { "+G" }).arg(log);
+    Ok(command)
+}
+
+pub fn remove(id: u32) -> Result<String, String> {
+    let run = store::load(id)?;
+    if run.status().is_active() {
+        return Err(format!("run {id} is still running; kill it first"));
+    }
+    std::fs::remove_dir_all(run.dir()).map_err(|e| e.to_string())?;
+    Ok(format!("removed run {id}"))
+}
+
+/// One line per run: id, status, started, duration, repo@commit, command.
+pub fn print_list() {
+    for run in store::load_all() {
+        println!(
+            "{:>4}  {:<14} {}  {:>7}  {:<24} {}",
+            run.id,
+            run.status().label(),
+            run.started.format("%b %d %H:%M"),
+            duration(&run),
+            where_from(&run),
+            run.name.clone().unwrap_or_else(|| run.command_line())
+        );
+    }
+}
+
+/// "rejected@1a2b3c4d+" (repo folder @ commit, + if there were uncommitted changes)
+pub fn where_from(run: &Run) -> String {
+    let folder = run.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    match &run.git {
+        Some(git) => format!("{folder}@{}{}", short(&git.commit), if git.dirty { "+" } else { "" }),
+        None => folder.to_string(),
+    }
+}
+
+/// "3h12m", "45s"; running runs count up to now.
+pub fn duration(run: &Run) -> String {
+    let end = run.ended.unwrap_or_else(chrono::Local::now);
+    let seconds = (end - run.started).num_seconds().max(0);
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m{:02}s", seconds / 60, seconds % 60),
+        3600..=86399 => format!("{}h{:02}m", seconds / 3600, (seconds % 3600) / 60),
+        _ => format!("{}d{:02}h", seconds / 86400, (seconds % 86400) / 3600),
+    }
+}
+
+/// The last `count` lines of a log, without terminal color codes and with progress-bar
+/// redraws (carriage returns) collapsed to their final state.
+pub fn log_tail(run: &Run, count: usize) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(run.log_path()) else { return Vec::new() };
+    let start = bytes.len().saturating_sub(64 * 1024);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| strip_escapes(line.rsplit('\r').find(|part| !part.is_empty()).unwrap_or("")))
+        .collect();
+    lines[lines.len().saturating_sub(count)..].to_vec()
+}
+
+fn strip_escapes(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // ESC [ ... letter  (colors, cursor movement)
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else if !c.is_control() || c == '\t' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_escapes;
+    use crate::store::shell_quote;
+
+    #[test]
+    fn strips_colors_and_control_characters() {
+        assert_eq!(strip_escapes("\u{1b}[32mok\u{1b}[0m done\u{7}"), "ok done");
+    }
+
+    #[test]
+    fn quotes_only_when_needed() {
+        assert_eq!(shell_quote("run_all.py"), "run_all.py");
+        assert_eq!(shell_quote("two words"), "'two words'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+}

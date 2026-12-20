@@ -1,0 +1,13 @@
+[package]
+name = "runs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Start commands in tmux and keep a record of every run: command, git commit, log, exit status."
+
+[dependencies]
+ratatui = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+libc = "0.2"

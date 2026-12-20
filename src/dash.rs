@@ -1,0 +1,273 @@
+// `runs --dash`: a live board of every run, refreshed every second.
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
+use ratatui::Frame;
+
+use crate::control;
+use crate::store::{self, Run, Status};
+
+const REFRESH_EVERY: Duration = Duration::from_secs(1);
+
+struct Dash {
+    runs: Vec<Run>,
+    table: TableState,
+    /// The selected run's id, so the selection survives refreshes.
+    selected_id: Option<u32>,
+    show_finished: bool,
+    /// A kill waiting for y/n.
+    confirm_kill: Option<u32>,
+    message: String,
+    quit: bool,
+}
+
+pub fn run() -> std::io::Result<()> {
+    let mut dash = Dash {
+        runs: Vec::new(),
+        table: TableState::default(),
+        selected_id: None,
+        show_finished: true,
+        confirm_kill: None,
+        message: String::new(),
+        quit: false,
+    };
+    dash.refresh();
+    let mut terminal = ratatui::init();
+    let mut last_refresh = Instant::now();
+
+    let result = loop {
+        if let Err(error) = terminal.draw(|frame| draw(frame, &mut dash)) {
+            break Err(error);
+        }
+        if dash.quit {
+            break Ok(());
+        }
+        if event::poll(Duration::from_millis(250))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    if let Some(mut command) = dash.handle_key(key.code, key.modifiers) {
+                        // Hand the terminal to tmux or less, then take it back.
+                        ratatui::restore();
+                        let _ = command.status();
+                        terminal = ratatui::init();
+                        terminal.clear()?;
+                        dash.refresh();
+                    }
+                }
+            }
+        }
+        if last_refresh.elapsed() >= REFRESH_EVERY {
+            dash.refresh();
+            last_refresh = Instant::now();
+        }
+    };
+    ratatui::restore();
+    result
+}
+
+impl Dash {
+    fn refresh(&mut self) {
+        self.runs = store::load_all();
+        self.restore_selection();
+    }
+
+    fn visible(&self) -> Vec<&Run> {
+        self.runs.iter().filter(|run| self.show_finished || run.status().is_active()).collect()
+    }
+
+    fn selected(&self) -> Option<&Run> {
+        self.visible().get(self.table.selected()?).copied()
+    }
+
+    fn restore_selection(&mut self) {
+        let visible = self.visible();
+        let index = self
+            .selected_id
+            .and_then(|id| visible.iter().position(|run| run.id == id))
+            .or(if visible.is_empty() { None } else { Some(0) });
+        self.selected_id = index.map(|i| visible[i].id);
+        self.table.select(index);
+    }
+
+    fn move_selection(&mut self, step: isize) {
+        let count = self.visible().len();
+        if count == 0 {
+            return;
+        }
+        let index = (self.table.selected().unwrap_or(0) as isize + step).clamp(0, count as isize - 1) as usize;
+        self.selected_id = Some(self.visible()[index].id);
+        self.table.select(Some(index));
+    }
+
+    /// Returns a command to run in the terminal (attach, log), if the key asked for one.
+    fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
+        if let Some(id) = self.confirm_kill.take() {
+            self.message = match code {
+                KeyCode::Char('y') => control::kill(id, false).unwrap_or_else(|e| e),
+                KeyCode::Char('Y') => control::kill(id, true).unwrap_or_else(|e| e),
+                _ => "not killed".into(),
+            };
+            self.refresh();
+            return None;
+        }
+        self.message.clear();
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Char('f') => {
+                self.show_finished = !self.show_finished;
+                self.restore_selection();
+            }
+            KeyCode::Enter | KeyCode::Char('a') => {
+                let run = self.selected()?;
+                match control::attach_command(run) {
+                    Ok(command) => return Some(command),
+                    Err(error) => self.message = error,
+                }
+            }
+            KeyCode::Char('l') => {
+                let run = self.selected()?;
+                match control::log_command(run) {
+                    Ok(command) => return Some(command),
+                    Err(error) => self.message = error,
+                }
+            }
+            KeyCode::Char('x') => {
+                let run = self.selected()?;
+                let (id, running) = (run.id, run.status() == Status::Running);
+                if running {
+                    self.confirm_kill = Some(id);
+                    self.message = format!("kill run {id}? y = TERM, Y = KILL (force), anything else = no");
+                } else {
+                    self.message = format!("run {id} isn't running");
+                }
+            }
+            KeyCode::Char('d') => {
+                let id = self.selected()?.id;
+                self.message = control::remove(id).unwrap_or_else(|e| e);
+                self.refresh();
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+fn draw(frame: &mut Frame, dash: &mut Dash) {
+    let [header, table, details, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Percentage(45),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+
+    let running = dash.runs.iter().filter(|run| run.status() == Status::Running).count();
+    let failed = dash.runs.iter().filter(|run| matches!(run.status(), Status::Failed(_) | Status::Lost)).count();
+    frame.render_widget(
+        Line::from(vec![
+            Span::from(" runs ").bold().reversed(),
+            Span::raw("  "),
+            Span::styled(format!("{running} running"), status_style(&Status::Running)),
+            Span::raw(" · "),
+            Span::styled(format!("{failed} failed or lost"), status_style(&Status::Failed(1))),
+            Span::raw(format!(" · {} total", dash.runs.len())).dim(),
+        ]),
+        header,
+    );
+
+    let rows: Vec<Row> = dash
+        .visible()
+        .iter()
+        .map(|run| {
+            let status = run.status();
+            Row::new(vec![
+                Cell::from(run.id.to_string()),
+                Cell::from(status.label()).style(status_style(&status)),
+                Cell::from(run.name.clone().unwrap_or_else(|| run.command_line())),
+                Cell::from(control::where_from(run)),
+                Cell::from(run.started.format("%b %d %H:%M").to_string()),
+                Cell::from(control::duration(run)),
+            ])
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(5),
+        Constraint::Length(14),
+        Constraint::Fill(1),
+        Constraint::Length(26),
+        Constraint::Length(13),
+        Constraint::Length(8),
+    ];
+    let table_widget = Table::new(rows, widths)
+        .header(Row::new(["id", "status", "command", "repo@commit", "started", "time"]).style(Style::new().bold().dim()))
+        .row_highlight_style(Style::new().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▶ ")
+        .block(Block::new().borders(Borders::BOTTOM).border_style(Style::new().dim()));
+    frame.render_stateful_widget(table_widget, table, &mut dash.table);
+
+    if let Some(run) = dash.selected().cloned() {
+        let label = |text: &str| Span::styled(format!("{text:<8}"), Style::new().dim());
+        let mut lines = vec![
+            Line::from(vec![label("command"), Span::raw(run.command_line()).bold()]),
+            Line::from(vec![label("dir"), Span::raw(run.cwd.clone()), Span::raw(format!("   on {}", run.host)).dim()]),
+        ];
+        if let Some(git) = &run.git {
+            let mut git_line = vec![label("git"), Span::raw(git.commit.clone())];
+            if let Some(branch) = &git.branch {
+                git_line.push(Span::raw(format!(" ({branch})")));
+            }
+            if git.dirty {
+                git_line.push(Span::raw("  + uncommitted changes, saved in diff.patch").yellow());
+            }
+            lines.push(Line::from(git_line));
+        }
+        lines.push(Line::from(vec![label("log"), Span::raw(run.log_path().display().to_string()).dim()]));
+        lines.push(Line::raw(""));
+        let room = (details.height as usize).saturating_sub(lines.len());
+        for line in control::log_tail(&run, room) {
+            lines.push(Line::raw(line));
+        }
+        frame.render_widget(Paragraph::new(Text::from(lines)), details);
+    } else {
+        frame.render_widget(Paragraph::new("No runs yet. Start one with: runs -- <command>").dim(), details);
+    }
+
+    let footer_line = if !dash.message.is_empty() {
+        Line::from(dash.message.clone()).yellow()
+    } else {
+        let keys = [
+            ("↑↓", "move"),
+            ("enter", "attach"),
+            ("l", "log"),
+            ("x", "kill"),
+            ("d", "delete record"),
+            ("f", "show/hide finished"),
+            ("q", "quit"),
+        ];
+        Line::from(
+            keys.iter()
+                .flat_map(|(key, what)| [Span::raw(format!(" {key} ")).bold(), Span::raw(format!("{what} ")).dim()])
+                .collect::<Vec<_>>(),
+        )
+    };
+    frame.render_widget(footer_line, footer);
+}
+
+fn status_style(status: &Status) -> Style {
+    match status {
+        Status::Starting | Status::Running => Style::new().fg(Color::Yellow),
+        Status::Done => Style::new().fg(Color::Green),
+        Status::Failed(_) | Status::Lost => Style::new().fg(Color::Red).bold(),
+        Status::Killed(_) => Style::new().fg(Color::Magenta),
+        Status::OtherHost => Style::new().dim(),
+    }
+}
