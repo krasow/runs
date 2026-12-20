@@ -111,6 +111,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Becomes less or tmux attach (exec), so Ctrl-C and the terminal are theirs alone.
 fn run_in_terminal(mut command: std::process::Command) -> Result<(), String> {
-    command.status().map(|_| ()).map_err(|e| e.to_string())
+    use std::os::unix::process::CommandExt;
+    Err(command.exec().to_string())
 }

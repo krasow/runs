@@ -67,7 +67,7 @@ pub fn run() -> std::io::Result<()> {
                     if let Some(mut command) = dash.handle_key(key.code, key.modifiers) {
                         // Hand the terminal to tmux or less, then take it back.
                         ratatui::restore();
-                        let _ = command.status();
+                        run_ignoring_ctrl_c(&mut command);
                         terminal = ratatui::init();
                         terminal.clear()?;
                         dash.refresh();
@@ -84,6 +84,22 @@ pub fn run() -> std::io::Result<()> {
     result
 }
 
+/// Runs less or tmux attach in the terminal. They share the dashboard's process group, so a Ctrl-C
+/// meant for them (less needs one to stop following a log) would also kill the dashboard: ignore it
+/// here meanwhile, and give the command default handling back.
+fn run_ignoring_ctrl_c(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let _ = command.status();
+    unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+}
+
 impl Dash {
     fn refresh(&mut self) {
         self.runs = store::load_all();
@@ -96,11 +112,20 @@ impl Dash {
             let members = usage::tree(&table, pid as i32);
             owner.extend(members.iter().map(|member| (*member, run.id as i32)));
             let now = usage::total(&table, &members);
-            // CPU % over the last refresh: CPU seconds used since then / seconds passed.
-            let percent = self.live.get(&run.id).and_then(|(before, _)| {
-                let seconds = self.last_sample.elapsed().as_secs_f64();
-                (seconds > 0.2).then(|| 100.0 * (now.cpu_seconds - before.cpu_seconds).max(0.0) / seconds)
-            });
+            // CPU % since the last refresh: CPU seconds used since then / seconds passed. With no
+            // earlier reading (the dashboard just opened), the average since the run started; when
+            // refreshes come too close together to measure, the previous value.
+            let since_last = self.last_sample.elapsed().as_secs_f64();
+            let percent = match self.live.get(&run.id) {
+                Some((before, _)) if since_last > 0.2 => {
+                    Some(100.0 * (now.cpu_seconds - before.cpu_seconds).max(0.0) / since_last)
+                }
+                Some((_, previous)) => *previous,
+                None => {
+                    let running_for = (chrono::Local::now() - run.started).num_milliseconds() as f64 / 1000.0;
+                    (running_for > 0.0).then(|| 100.0 * now.cpu_seconds / running_for)
+                }
+            };
             live.insert(run.id, (now, percent));
         }
         self.live = live;
