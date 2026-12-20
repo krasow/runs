@@ -65,6 +65,7 @@ fn start(spec: Spec) -> Result<(), String> {
         ended: None,
         exit_code: None,
         signal: None,
+        note: None,
         rerun_of,
         worktree,
     };
@@ -207,7 +208,7 @@ fn git_info(cwd: &Path, diff_path: &Path) -> Option<GitInfo> {
 
 /// The wrapper inside the tmux window (`runs __exec <id>`); see the top of this file.
 pub fn exec(id: u32) -> Result<(), String> {
-    let mut run = store::load(id)?;
+    let run = store::load(id)?;
     let env_file = run.dir().join("env.json");
     let environment: BTreeMap<String, String> = fs::read_to_string(&env_file)
         .ok()
@@ -236,25 +237,29 @@ pub fn exec(id: u32) -> Result<(), String> {
         .spawn();
     let status = match &mut child {
         Ok(child) => {
-            run.pid = Some(child.id());
-            run.proc_start = store::process_start_time(child.id());
-            run.save()?;
+            let (pid, proc_start) = (child.id(), store::process_start_time(child.id()));
+            store::update(id, |run| {
+                run.pid = Some(pid);
+                run.proc_start = proc_start;
+            })?;
             child.wait().map_err(|e| e.to_string())?
         }
         Err(error) => {
             eprintln!("runs: couldn't start {}: {error}", run.command[0]);
-            run.ended = Some(Local::now());
-            run.exit_code = Some(127);
-            run.save()?;
+            store::update(id, |run| {
+                run.ended = Some(Local::now());
+                run.exit_code = Some(127);
+            })?;
             pause_before_closing();
             return Ok(());
         }
     };
 
-    run.ended = Some(Local::now());
-    run.exit_code = status.code();
-    run.signal = status.signal();
-    run.save()?;
+    let run = store::update(id, |run| {
+        run.ended = Some(Local::now());
+        run.exit_code = status.code();
+        run.signal = status.signal();
+    })?;
     println!("── run {id} {}", run.status().label());
     if !status.success() {
         pause_before_closing();

@@ -32,6 +32,9 @@ pub struct Run {
     pub exit_code: Option<i32>,
     /// Set when the run was ended by a signal (e.g. 15 for --kill, 9 for --kill --force).
     pub signal: Option<i32>,
+    /// Your note on the run (`runs --note`, or `n` in the dashboard).
+    #[serde(default)]
+    pub note: Option<String>,
     /// Set for `runs --rerun`: the run this one repeats.
     #[serde(default)]
     pub rerun_of: Option<u32>,
@@ -204,6 +207,15 @@ pub fn load(id: u32) -> Result<Run, String> {
 }
 
 /// Every run, newest first. Folders that can't be read are skipped.
+/// Changes a run's record: loads the latest copy, applies `change` and saves it, so the wrapper
+/// recording the exit and you adding a note don't overwrite each other's changes.
+pub fn update(id: u32, change: impl FnOnce(&mut Run)) -> Result<Run, String> {
+    let mut run = load(id)?;
+    change(&mut run);
+    run.save()?;
+    Ok(run)
+}
+
 pub fn load_all() -> Vec<Run> {
     let mut runs: Vec<Run> = all_ids().into_iter().filter_map(|id| load(id).ok()).collect();
     runs.sort_by(|a, b| b.id.cmp(&a.id));

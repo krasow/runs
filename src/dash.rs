@@ -23,6 +23,8 @@ struct Dash {
     show_finished: bool,
     /// A kill waiting for y/n.
     confirm_kill: Option<u32>,
+    /// A note being typed: the run's id and the text so far.
+    editing_note: Option<(u32, String)>,
     message: String,
     quit: bool,
 }
@@ -34,6 +36,7 @@ pub fn run() -> std::io::Result<()> {
         selected_id: None,
         show_finished: true,
         confirm_kill: None,
+        editing_note: None,
         message: String::new(),
         quit: false,
     };
@@ -107,6 +110,25 @@ impl Dash {
 
     /// Returns a command to run in the terminal (attach, log), if the key asked for one.
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
+        if let Some((id, mut text)) = self.editing_note.take() {
+            match code {
+                KeyCode::Enter => {
+                    self.message = control::set_note(id, &text).unwrap_or_else(|e| e);
+                    self.refresh();
+                }
+                KeyCode::Esc => self.message = "note not changed".into(),
+                KeyCode::Backspace => {
+                    text.pop();
+                    self.editing_note = Some((id, text));
+                }
+                KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                    text.push(c);
+                    self.editing_note = Some((id, text));
+                }
+                _ => self.editing_note = Some((id, text)),
+            }
+            return None;
+        }
         if let Some(id) = self.confirm_kill.take() {
             self.message = match code {
                 KeyCode::Char('y') => control::kill(id, false).unwrap_or_else(|e| e),
@@ -139,6 +161,10 @@ impl Dash {
                     Ok(command) => return Some(command),
                     Err(error) => self.message = error,
                 }
+            }
+            KeyCode::Char('n') => {
+                let run = self.selected()?;
+                self.editing_note = Some((run.id, run.note.clone().unwrap_or_default()));
             }
             KeyCode::Char('x') => {
                 let run = self.selected()?;
@@ -192,7 +218,10 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
             Row::new(vec![
                 Cell::from(run.id.to_string()),
                 Cell::from(status.label()).style(status_style(&status)),
-                Cell::from(run.title()),
+                Cell::from(Line::from(vec![
+                    Span::raw(run.title()),
+                    Span::raw(run.note.as_ref().map(|note| format!("  # {note}")).unwrap_or_default()).cyan(),
+                ])),
                 Cell::from(control::where_from(run)),
                 Cell::from(run.started.format("%b %d %H:%M").to_string()),
                 Cell::from(control::duration(run)),
@@ -230,6 +259,9 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
             }
             lines.push(Line::from(git_line));
         }
+        if let Some(note) = &run.note {
+            lines.push(Line::from(vec![label("note"), Span::raw(note.clone()).cyan()]));
+        }
         if let Some(original) = run.rerun_of {
             let how = match &run.worktree {
                 Some(worktree) => format!("rerun of {original}, with its exact code (worktree {})", worktree.path),
@@ -248,13 +280,20 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
         frame.render_widget(Paragraph::new("No runs yet. Start one with: runs -- <command>").dim(), details);
     }
 
-    let footer_line = if !dash.message.is_empty() {
+    let footer_line = if let Some((id, text)) = &dash.editing_note {
+        Line::from(vec![
+            Span::raw(format!(" note for run {id}: ")).bold(),
+            Span::raw(format!("{text}█")),
+            Span::raw("   enter save · esc cancel · empty removes it").dim(),
+        ])
+    } else if !dash.message.is_empty() {
         Line::from(dash.message.clone()).yellow()
     } else {
         let keys = [
             ("↑↓", "move"),
             ("enter", "attach"),
             ("l", "log"),
+            ("n", "note"),
             ("x", "kill"),
             ("d", "delete record"),
             ("f", "show/hide finished"),

@@ -20,6 +20,7 @@ Usage:
   runs --rerun ID --exact       ... with the run's exact code: a temporary git worktree at its
                                 commit plus its uncommitted changes (removed with --rm/--clear)
   runs --kill ID [--force]      Stop it: TERM to its whole process group (--force: KILL)
+  runs --note ID TEXT           Add a note to a run (\"\" removes it; no text shows it)
   runs --rm ID                  Delete a finished run's record
   runs --clear [--yes]          Delete every finished run's record (asks first unless --yes)
   runs -h, --help               Show this help
@@ -28,6 +29,7 @@ Dashboard keys:
   up/down, j/k     Move
   enter, a         Attach to the run's tmux window
   l                Open its log
+  n                Write a note on it (enter saves, esc cancels)
   x                Kill it (asks first: y = TERM, Y = KILL)
   d                Delete its record (finished runs only)
   f                Show or hide finished runs
@@ -85,6 +87,16 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("--log") | Some("log") => run_in_terminal(control::log_command(&store::load(id_arg(1)?)?)?),
         Some("--rm") | Some("rm") => {
             println!("{}", control::remove(id_arg(1)?)?);
+            Ok(())
+        }
+        Some("--note") | Some("note") => {
+            let id = id_arg(1)?;
+            if args.len() == 2 {
+                let run = store::load(id)?;
+                println!("{}", run.note.unwrap_or_else(|| format!("run {id} has no note")));
+            } else {
+                println!("{}", control::set_note(id, &args[2..].join(" "))?);
+            }
             Ok(())
         }
         Some("--clear") | Some("clear") => {

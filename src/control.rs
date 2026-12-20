@@ -59,6 +59,13 @@ pub fn remove(id: u32) -> Result<String, String> {
     Ok(format!("removed run {id}"))
 }
 
+/// `runs --note ID TEXT`: sets the run's note; empty text removes it.
+pub fn set_note(id: u32, text: &str) -> Result<String, String> {
+    let text = text.trim();
+    store::update(id, |run| run.note = (!text.is_empty()).then(|| text.to_string()))?;
+    Ok(if text.is_empty() { format!("removed run {id}'s note") } else { format!("noted run {id}: {text}") })
+}
+
 /// Deletes every finished run's record (running ones are kept). Asks first unless `yes`.
 pub fn clear(yes: bool) -> Result<String, String> {
     let finished: Vec<Run> = store::load_all().into_iter().filter(|run| !run.status().is_active()).collect();
@@ -93,8 +100,11 @@ pub fn print_list() {
             run.started.format("%b %d %H:%M"),
             duration(&run),
             where_from(&run),
-            run.title()
+            run.title(),
         );
+        if let Some(note) = &run.note {
+            println!("{:>4}  # {note}", "");
+        }
     }
 }
 
