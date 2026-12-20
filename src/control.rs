@@ -59,6 +59,30 @@ pub fn remove(id: u32) -> Result<String, String> {
     Ok(format!("removed run {id}"))
 }
 
+/// Deletes every finished run's record (running ones are kept). Asks first unless `yes`.
+pub fn clear(yes: bool) -> Result<String, String> {
+    let finished: Vec<Run> = store::load_all().into_iter().filter(|run| !run.status().is_active()).collect();
+    let kept = store::load_all().len() - finished.len();
+    if finished.is_empty() {
+        return Ok("no finished runs to clear".into());
+    }
+    if !yes {
+        let ids: Vec<String> = finished.iter().rev().map(|run| run.id.to_string()).collect();
+        print!("delete {} finished run(s) ({}), with their logs? [y/N] ", finished.len(), ids.join(", "));
+        std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            return Ok("nothing deleted".into());
+        }
+    }
+    for run in &finished {
+        std::fs::remove_dir_all(run.dir()).map_err(|e| format!("{}: {e}", run.dir().display()))?;
+    }
+    let kept_note = if kept > 0 { format!("; kept {kept} still running") } else { String::new() };
+    Ok(format!("deleted {} run(s){kept_note}", finished.len()))
+}
+
 /// One line per run: id, status, started, duration, repo@commit, command.
 pub fn print_list() {
     for run in store::load_all() {

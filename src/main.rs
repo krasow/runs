@@ -18,6 +18,7 @@ Usage:
   runs --log ID                 Its output in less (following it while it runs)
   runs --kill ID [--force]      Stop it: TERM to its whole process group (--force: KILL)
   runs --rm ID                  Delete a finished run's record
+  runs --clear [--yes]          Delete every finished run's record (asks first unless --yes)
   runs -h, --help               Show this help
 
 Dashboard keys:
@@ -76,6 +77,11 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("--log") | Some("log") => run_in_terminal(control::log_command(&store::load(id_arg(1)?)?)?),
         Some("--rm") | Some("rm") => {
             println!("{}", control::remove(id_arg(1)?)?);
+            Ok(())
+        }
+        Some("--clear") | Some("clear") => {
+            let yes = args.iter().any(|a| a == "--yes" || a == "-y");
+            println!("{}", control::clear(yes)?);
             Ok(())
         }
         Some("__exec") => launch::exec(id_arg(1)?),
