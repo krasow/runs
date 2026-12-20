@@ -12,6 +12,9 @@ runs --kill 9                # stop run 9 and everything it started
 runs --help                  # everything else
 ```
 
+To try it, [examples/run_all.py](examples/run_all.py) is a fake benchmark sweep: plain (about a minute),
+`--fail` (crashes halfway) or `--long` (about 10 minutes, to try `--attach` and `--kill`).
+
 Each run gets your current environment (conda, modules, ...) and a real terminal, and its output
 is also saved to a log. Records live in `~/.local/share/runs/<id>/`, including uncommitted changes
 (`diff.patch`) so you can tell exactly what code produced a result. Set `RUNS_DIR` to change the folder.
