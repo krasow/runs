@@ -19,5 +19,6 @@ To try it, [examples/run_all.py](examples/run_all.py) is a fake benchmark sweep:
 `--fail` (crashes halfway) or `--long` (about 10 minutes, to try `--attach` and `--kill`).
 
 Each run gets your current environment (conda, modules, ...) and a real terminal, and its output
-is also saved to a log. Records live in `~/.local/share/runs/<id>/`, including uncommitted changes
+is also saved to a log. The dashboard shows each run's memory and CPU use, live while it runs and
+the peak and total once it ends. Records live in `~/.local/share/runs/<id>/`, including uncommitted changes
 (`diff.patch`) so you can tell exactly what code produced a result. Set `RUNS_DIR` to change the folder.

@@ -32,6 +32,11 @@ pub struct Run {
     pub exit_code: Option<i32>,
     /// Set when the run was ended by a signal (e.g. 15 for --kill, 9 for --kill --force).
     pub signal: Option<i32>,
+    /// Peak memory of its largest process, and total CPU time (user + system) of everything it ran.
+    #[serde(default)]
+    pub peak_memory_kb: Option<u64>,
+    #[serde(default)]
+    pub cpu_seconds: Option<f64>,
     /// Your note on the run (`runs --note`, or `n` in the dashboard).
     #[serde(default)]
     pub note: Option<String>,

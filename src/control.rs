@@ -120,7 +120,12 @@ pub fn where_from(run: &Run) -> String {
 /// "3h12m", "45s"; running runs count up to now.
 pub fn duration(run: &Run) -> String {
     let end = run.ended.unwrap_or_else(chrono::Local::now);
-    let seconds = (end - run.started).num_seconds().max(0);
+    format_seconds((end - run.started).num_seconds())
+}
+
+/// "45s", "3m05s", "3h12m", "2d04h"
+pub fn format_seconds(seconds: i64) -> String {
+    let seconds = seconds.max(0);
     match seconds {
         0..=59 => format!("{seconds}s"),
         60..=3599 => format!("{}m{:02}s", seconds / 60, seconds % 60),

@@ -1,5 +1,6 @@
 // `runs --dash`: a live board of every run, refreshed every second.
 
+use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use ratatui::Frame;
 
 use crate::control;
 use crate::store::{self, Run, Status};
+use crate::usage::{self, Live};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(1);
 
@@ -23,6 +25,9 @@ struct Dash {
     show_finished: bool,
     /// A kill waiting for y/n.
     confirm_kill: Option<u32>,
+    /// Running runs' current usage, and the CPU % since the previous refresh.
+    live: HashMap<u32, (Live, Option<f64>)>,
+    last_sample: Instant,
     /// A note being typed: the run's id and the text so far.
     editing_note: Option<(u32, String)>,
     message: String,
@@ -37,6 +42,8 @@ pub fn run() -> std::io::Result<()> {
         show_finished: true,
         confirm_kill: None,
         editing_note: None,
+        live: HashMap::new(),
+        last_sample: Instant::now(),
         message: String::new(),
         quit: false,
     };
@@ -77,7 +84,42 @@ pub fn run() -> std::io::Result<()> {
 impl Dash {
     fn refresh(&mut self) {
         self.runs = store::load_all();
+        let groups = usage::by_process_group();
+        let mut live = HashMap::new();
+        for run in self.runs.iter().filter(|run| run.status() == Status::Running) {
+            let group = unsafe { libc::getpgid(run.pid.unwrap_or(0) as i32) };
+            let Some(now) = groups.get(&group).copied() else { continue };
+            // CPU % over the last refresh: CPU seconds used since then / seconds passed.
+            let percent = self.live.get(&run.id).and_then(|(before, _)| {
+                let seconds = self.last_sample.elapsed().as_secs_f64();
+                (seconds > 0.2).then(|| 100.0 * (now.cpu_seconds - before.cpu_seconds).max(0.0) / seconds)
+            });
+            live.insert(run.id, (now, percent));
+        }
+        self.live = live;
+        self.last_sample = Instant::now();
         self.restore_selection();
+    }
+
+    /// The memory column: now for running runs, the peak for finished ones.
+    fn memory(&self, run: &Run) -> String {
+        match self.live.get(&run.id) {
+            Some((now, _)) => usage::format_memory(now.memory_kb),
+            None => run.peak_memory_kb.map(usage::format_memory).unwrap_or_default(),
+        }
+    }
+
+    /// The CPU column, as % of one core: over the last second for running runs, the average for finished ones.
+    fn cpu(&self, run: &Run) -> String {
+        match self.live.get(&run.id) {
+            Some((_, percent)) => percent.map(|p| format!("{p:.0}%")).unwrap_or_default(),
+            None => match (run.cpu_seconds, run.ended) {
+                (Some(cpu), Some(ended)) => {
+                    usage::format_cpu(cpu, (ended - run.started).num_milliseconds() as f64 / 1000.0)
+                }
+                _ => String::new(),
+            },
+        }
     }
 
     fn visible(&self) -> Vec<&Run> {
@@ -225,6 +267,8 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
                 Cell::from(control::where_from(run)),
                 Cell::from(run.started.format("%b %d %H:%M").to_string()),
                 Cell::from(control::duration(run)),
+                Cell::from(dash.memory(run)),
+                Cell::from(dash.cpu(run)),
             ])
         })
         .collect();
@@ -235,9 +279,11 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
         Constraint::Length(26),
         Constraint::Length(13),
         Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(6),
     ];
     let table_widget = Table::new(rows, widths)
-        .header(Row::new(["id", "status", "command", "repo@commit", "started", "time"]).style(Style::new().bold().dim()))
+        .header(Row::new(["id", "status", "command", "repo@commit", "started", "time", "memory", "cpu"]).style(Style::new().bold().dim()))
         .row_highlight_style(Style::new().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
         .highlight_symbol("▶ ")
         .block(Block::new().borders(Borders::BOTTOM).border_style(Style::new().dim()));
@@ -258,6 +304,26 @@ fn draw(frame: &mut Frame, dash: &mut Dash) {
                 git_line.push(Span::raw("  + uncommitted changes, saved in diff.patch").yellow());
             }
             lines.push(Line::from(git_line));
+        }
+        let usage_line = match dash.live.get(&run.id) {
+            Some((now, _)) => Some(format!(
+                "now {} memory, {} CPU, {} process{}",
+                usage::format_memory(now.memory_kb),
+                dash.cpu(&run),
+                now.processes,
+                if now.processes == 1 { "" } else { "es" }
+            )),
+            None => run.cpu_seconds.map(|cpu| {
+                format!(
+                    "peak {} memory (largest process), {} CPU time (average {} of one core)",
+                    usage::format_memory(run.peak_memory_kb.unwrap_or(0)),
+                    control::format_seconds(cpu as i64),
+                    dash.cpu(&run)
+                )
+            }),
+        };
+        if let Some(text) = usage_line {
+            lines.push(Line::from(vec![label("usage"), Span::raw(text)]));
         }
         if let Some(note) = &run.note {
             lines.push(Line::from(vec![label("note"), Span::raw(note.clone()).cyan()]));

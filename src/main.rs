@@ -5,6 +5,7 @@ mod dash;
 mod launch;
 mod logfilter;
 mod store;
+mod usage;
 
 const HELP: &str = "\
 runs: start commands in tmux and keep a record of every run
@@ -36,7 +37,7 @@ Dashboard keys:
   q, esc           Quit
 
 Each run records its command, folder, git commit (plus uncommitted changes in diff.patch),
-key environment variables, output and exit status in ~/.local/share/runs/<id>/
+key environment variables, output, exit status, peak memory and CPU time in ~/.local/share/runs/<id>/
 (set RUNS_DIR to change). The command gets your current environment (conda, modules, ...).";
 
 fn main() {

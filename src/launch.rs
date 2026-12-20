@@ -65,6 +65,8 @@ fn start(spec: Spec) -> Result<(), String> {
         ended: None,
         exit_code: None,
         signal: None,
+        peak_memory_kb: None,
+        cpu_seconds: None,
         note: None,
         rerun_of,
         worktree,
@@ -242,7 +244,7 @@ pub fn exec(id: u32) -> Result<(), String> {
                 run.pid = Some(pid);
                 run.proc_start = proc_start;
             })?;
-            child.wait().map_err(|e| e.to_string())?
+            wait_with_usage(pid)?
         }
         Err(error) => {
             eprintln!("runs: couldn't start {}: {error}", run.command[0]);
@@ -255,16 +257,38 @@ pub fn exec(id: u32) -> Result<(), String> {
         }
     };
 
+    let (status, usage) = status;
     let run = store::update(id, |run| {
         run.ended = Some(Local::now());
         run.exit_code = status.code();
         run.signal = status.signal();
+        run.peak_memory_kb = Some(usage.ru_maxrss.max(0) as u64);
+        let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+        run.cpu_seconds = Some(seconds(usage.ru_utime) + seconds(usage.ru_stime));
     })?;
     println!("── run {id} {}", run.status().label());
     if !status.success() {
         pause_before_closing();
     }
     Ok(())
+}
+
+/// Waits for the command and returns its exit status plus the kernel's resource totals for it and
+/// every descendant it waited for: CPU time, and the peak memory of the largest one.
+fn wait_with_usage(pid: u32) -> Result<(std::process::ExitStatus, libc::rusage), String> {
+    let mut raw_status = 0;
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        let result = unsafe { libc::wait4(pid as i32, &mut raw_status, 0, &mut usage) };
+        if result == pid as i32 {
+            return Ok((std::process::ExitStatus::from_raw(raw_status), usage));
+        }
+        let error = std::io::Error::last_os_error();
+        // Ctrl-C or --kill reaching this wrapper interrupts the wait; keep waiting for the command.
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error.to_string());
+        }
+    }
 }
 
 extern "C" fn do_nothing(_signal: libc::c_int) {}
