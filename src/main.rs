@@ -24,6 +24,7 @@ Usage:
   runs --note ID TEXT           Add a note to a run (\"\" removes it; no text shows it)
   runs --rm ID                  Delete a finished run's record
   runs --clear [--yes]          Delete every finished run's record (asks first unless --yes)
+  runs -V, --version            Show the version
   runs -h, --help               Show this help
 
 Dashboard keys:
@@ -56,6 +57,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 
     match args.first().map(String::as_str) {
         None | Some("--dash") | Some("dash") => dash::run().map_err(|e| e.to_string()),
+        Some("-V") | Some("--version") => {
+            println!("runs {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some("-h") | Some("--help") => {
             println!("{HELP}");
             Ok(())
